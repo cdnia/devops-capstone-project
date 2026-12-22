@@ -1,4 +1,8 @@
-# DevOps Capstone Template
+# devops-capstone-project
+This capstone project demonstrate my proficiency in :
+- Identify user requirements, write user stories, create and execute sprint plans;
+- Build an application composed of several microservices and employ containers and serverless for running apps in Cloud;
+- Develop test cases and test my app during various stages of its lifecycle; utilize CI/CD tools to update and deploy my app;
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Python 3.9](https://img.shields.io/badge/Python-3.9-green.svg)](https://shields.io/)
