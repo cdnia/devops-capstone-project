@@ -144,3 +144,36 @@ class TestAccountService(TestCase):
         response = self.client.delete(BASE_URL)
 
         self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+    
+    def test_update_an_account(self):
+        """It should update an existing account."""
+        account = self._create_accounts(1)[0]
+        account_data = account.serialize()
+        account_data["phone_number"] = "555-1111"
+
+        response = self.client.put(
+            f"{BASE_URL}/{account.id}",
+            json=account_data,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.get_json()["phone_number"], "555-1111")
+        self.assertEqual(
+            response.get_json()["date_joined"],
+            account_data["date_joined"],
+        )
+
+        read_response = self.client.get(f"{BASE_URL}/{account.id}")
+        self.assertEqual(read_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            read_response.get_json()["phone_number"],
+            "555-1111",
+        )
+
+    def test_update_account_not_found(self):
+        """It should return 404 when updating a missing account."""
+        account_data = AccountFactory().serialize()
+
+        response = self.client.put(f"{BASE_URL}/0", json=account_data)
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
