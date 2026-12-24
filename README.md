@@ -1,4 +1,7 @@
 # devops-capstone-project
+
+![Build Status](https://github.com/cdnia/devops-capstone-project/actions/workflows/ci-build.yaml/badge.svg)
+
 This capstone project demonstrate my proficiency in :
 - Identify user requirements, write user stories, create and execute sprint plans;
 - Build an application composed of several microservices and employ containers and serverless for running apps in Cloud;
