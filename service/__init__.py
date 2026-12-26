@@ -6,6 +6,8 @@ and SQL database
 """
 import sys
 from flask import Flask
+from flask_cors import CORS
+from flask_talisman import Talisman
 from service import config
 from service.common import log_handlers
 
@@ -13,6 +15,10 @@ from service.common import log_handlers
 app = Flask(__name__)
 app.config.from_object(config)
 
+# create an instance of the Talisman class
+talisman = Talisman(app)
+# create an instance of the CORS class
+cors = CORS(app)
 # Import the routes After the Flask app is created
 # pylint: disable=wrong-import-position, cyclic-import, wrong-import-order
 from service import routes, models  # noqa: F401 E402
