@@ -1,86 +1,436 @@
+# ==============================================================================
+# Accounts Microservice — Continuous Deployment Pipeline
+# ==============================================================================
 #
-# This pipeline needs the following tasks from Tekton Catalog
-#   - git-clone
-#   - flake8
+# Purpose:
+#   Automate the validation, containerization, and deployment of the Accounts
+#   microservice to an OpenShift Kubernetes cluster using Tekton.
 #
+# Architecture:
+#   1. Initialize and clean the shared workspace.
+#   2. Clone the requested Git repository and branch.
+#   3. Perform static code analysis and automated testing in parallel.
+#   4. Build and publish the container image after both quality gates pass.
+#   5. Deploy the resulting image and verify the Kubernetes rollout.
+#
+# External task dependencies:
+#   Tekton Catalog Tasks:
+#     - git-clone
+#     - flake8
+#
+#   Project-specific Tasks, defined in tekton/tasks.yaml:
+#     - cleanup
+#     - nose
+#
+#   OpenShift-provided ClusterTasks:
+#     - buildah
+#     - openshift-client
+#
+# Infrastructure prerequisites:
+#   - Tekton Pipelines installed in the target OpenShift cluster.
+#   - PersistentVolumeClaim defined in tekton/pvc.yaml.
+#   - A service account authorized to build, push, and deploy images.
+#   - Access to the target container image registry.
+#   - PostgreSQL service and corresponding Kubernetes Secret for the
+#     deployed application.
+#
+# Execution model:
+#   Pipeline runs are triggered manually for this MVP because the learning
+#   environment is ephemeral. The parameterized design allows future
+#   integration with event-driven triggers without rewriting the pipeline.
+#
+# ==============================================================================
+
 ---
+# Retain the API version required by the course environment and its existing
+# Task and ClusterTask definitions. Migration to a newer Tekton API should
+# be coordinated with the capabilities of the target cluster.
 apiVersion: tekton.dev/v1beta1
 kind: Pipeline
+
 metadata:
+  # Stable resource name used by the Tekton CLI and PipelineRun definitions.
   name: cd-pipeline
 
 spec:
+  # ============================================================================
+  # Shared workspace
+  # ============================================================================
+  #
+  # A shared workspace allows independently executed Tasks to access the same
+  # repository files, Dockerfile, and Kubernetes manifests without repeatedly
+  # cloning the repository or transferring artifacts between containers.
+  #
+  # The storage implementation is supplied at runtime by binding this workspace
+  # to a PersistentVolumeClaim, keeping the pipeline independent of a particular
+  # storage resource name.
+  #
+  # Because the lab reuses a single PVC and explicitly cleans it at initialization,
+  # PipelineRuns must not execute concurrently against that same claim.
+  # Production pipelines should use isolated workspaces for concurrent runs.
+
   workspaces:
     - name: pipeline-workspace
 
+  # ============================================================================
+  # Pipeline parameters
+  # ============================================================================
+  #
+  # Parameterization separates pipeline logic from environment-specific values.
+  # This avoids hardcoding repository URLs, Git branches, registry addresses,
+  # and image tags directly into reusable pipeline definitions.
+
   params:
+    # Repository URL is required at execution time, allowing the pipeline
+    # to build the intended repository without being coupled to one GitHub
+    # account or repository location.
     - name: repo-url
+
+    # Default to the main integration branch while allowing feature branches
+    # to be selected for development and pre-merge validation.
     - name: branch
       default: main
+
+    # Fully qualified destination image reference, including registry,
+    # namespace, repository, and tag.
+    #
+    # No default is provided because the target registry and namespace are
+    # environment-specific. Requiring an explicit value helps prevent
+    # publishing or deploying to an unintended destination.
+    #
+    # The same parameter is consumed by the build and deploy stages to
+    # maintain consistency between the image published and the image deployed.
     - name: build-image
 
   tasks:
+    # ==========================================================================
+    # Stage 1 — Initialize the workspace
+    # ==========================================================================
+    #
+    # A persistent workspace can retain files from previous PipelineRuns.
+    # Explicit cleanup prevents stale source code, generated artifacts, and
+    # previously modified deployment manifests from contaminating a new run.
+    #
+    # Reusing the project-specific cleanup Task keeps workspace preparation
+    # separate from repository cloning and allows that behavior to be maintained
+    # independently of the pipeline.
+
     - name: init
       workspaces:
         - name: source
           workspace: pipeline-workspace
+
       taskRef:
         name: cleanup
 
+      # No runAfter dependency is required because initialization is the
+      # first operation in the pipeline.
+
+    # ==========================================================================
+    # Stage 2 — Clone the source repository
+    # ==========================================================================
+    #
+    # Use the reusable git-clone Task from Tekton Catalog instead of maintaining
+    # a custom Git checkout script.
+    #
+    # This separates source retrieval from application-specific pipeline logic
+    # and delegates Git operations to an established reusable Task.
+    #
+    # The repository URL and revision are supplied through pipeline parameters,
+    # enabling the same pipeline to build different branches when required.
+
     - name: clone
       workspaces:
+        # The catalog Task exposes its destination workspace as "output".
+        # Bind that interface to the pipeline's shared workspace.
         - name: output
           workspace: pipeline-workspace
+
       taskRef:
         name: git-clone
+
       params:
         - name: url
           value: "$(params.repo-url)"
+
         - name: revision
           value: "$(params.branch)"
+
+      # Clone only after initialization has completed successfully so that
+      # residual workspace content cannot interfere with the checkout.
       runAfter:
         - init
 
+    # ==========================================================================
+    # Stage 3A — Static code analysis
+    # ==========================================================================
+    #
+    # Flake8 provides automated Python code-quality checks, including syntax
+    # issues, coding-style violations, and cyclomatic complexity analysis.
+    #
+    # Running linting before container image construction provides an early
+    # quality gate and avoids consuming build resources on code that does not
+    # satisfy the configured quality standards.
+    #
+    # The Tekton Catalog Task is reused rather than introducing another
+    # project-specific Task for an established linting workflow.
+
     - name: lint
       workspaces:
+        # Flake8 expects its input workspace to be named "source".
         - name: source
           workspace: pipeline-workspace
+
       taskRef:
         name: flake8
+
       params:
+        # Use the Python version specified by the course and the application's
+        # Dockerfile to reduce differences between the validation and runtime
+        # environments.
+        #
+        # The slim image avoids unnecessary operating-system packages compared
+        # with the full Python image.
         - name: image
           value: "python:3.9-slim"
+
+        # Restrict linting to the application service package to maintain
+        # consistency with the existing GitHub Actions CI pipeline.
+        #
+        # Linting the entire repository would introduce a different quality
+        # policy from the one established during the previous CI sprint.
         - name: path
           value: "service"
+
+        # Preserve the quality thresholds established by the existing
+        # continuous integration workflow.
         - name: args
-          value: ["--count", "--max-complexity=10", "--max-line-length=127", "--statistics"]
+          value:
+            # Report the total number of detected violations.
+            - "--count"
+
+            # Limit McCabe cyclomatic complexity to encourage maintainable,
+            # understandable application code.
+            - "--max-complexity=10"
+
+            # Retain the project's established maximum line length instead
+            # of introducing inconsistent formatting requirements.
+            - "--max-line-length=127"
+
+            # Include aggregated violation statistics in the execution logs
+            # to support troubleshooting and code-quality analysis.
+            - "--statistics"
+
+      # Linting requires the cloned repository but does not depend on the
+      # automated test results. It can therefore execute concurrently with
+      # the tests Task.
       runAfter:
         - clone
+
+    # ==========================================================================
+    # Stage 3B — Automated application testing
+    # ==========================================================================
+    #
+    # Execute the existing Nose-based automated test suite through the custom
+    # Task defined in tekton/tasks.yaml.
+    #
+    # Retain Nose because it is the test runner used throughout the project
+    # and explicitly required by the course. Migrating to another test runner
+    # would introduce an unrelated compatibility and maintenance change.
 
     - name: tests
       workspaces:
         - name: source
           workspace: pipeline-workspace
+
       taskRef:
         name: nose
+
       params:
+        # Use a dedicated SQLite test database rather than the PostgreSQL
+        # instance serving the deployed application.
+        #
+        # This isolates automated tests from deployed application data and
+        # removes the need to distribute PostgreSQL credentials to the
+        # testing Task.
+        #
+        # SQLite provides a lightweight database for the existing test suite.
+        # PostgreSQL-specific integration behavior would require additional
+        # tests against a separate, dedicated PostgreSQL test instance.
         - name: database_uri
           value: "sqlite:///test.db"
+
+        # Produce verbose, specification-oriented test output to improve
+        # readability and simplify investigation of failing tests.
+        #
+        # The custom Nose Task accepts its arguments as a string, unlike
+        # the array-based arguments exposed by the Flake8 Task.
         - name: args
           value: "-v --with-spec --spec-color"
+
+      # Testing depends on the cloned source code, not on the completion
+      # of linting. Executing both checks in parallel reduces the overall
+      # pipeline duration while preserving both quality gates.
       runAfter:
         - clone
 
+    # ==========================================================================
+    # Stage 4 — Build and publish the container image
+    # ==========================================================================
+    #
+    # Use the OpenShift-provided Buildah ClusterTask to construct the container
+    # image from the Dockerfile created during the previous sprint.
+    #
+    # Buildah supports container image construction without requiring a
+    # continuously running Docker daemon. This makes it suitable for
+    # containerized CI/CD environments, subject to the cluster's security
+    # policies and task configuration.
+    #
+    # Reusing the cluster-provided implementation avoids maintaining a
+    # separate custom image-building and registry-publishing Task.
+
     - name: build
       workspaces:
+        # Buildah reads the checked-out source files and Dockerfile from
+        # the same workspace used by linting and automated testing.
         - name: source
           workspace: pipeline-workspace
+
       taskRef:
         name: buildah
+
+        # Explicitly reference a cluster-scoped Task rather than a regular
+        # namespace-scoped Task, matching the resources provided by the
+        # course's OpenShift environment.
         kind: ClusterTask
+
       params:
+        # IMAGE specifies the destination image reference used by Buildah
+        # when publishing the application container to the target registry.
+        #
+        # Passing the value from the pipeline parameter avoids embedding
+        # learner-specific registry namespaces or image tags in source control.
         - name: IMAGE
           value: "$(params.build-image)"
+
+      # Require both independent quality gates to complete successfully.
+      #
+      # This dependency prevents the image from being built and published
+      # when either static analysis or automated testing fails.
       runAfter:
         - tests
         - lint
+
+    # ==========================================================================
+    # Stage 5 — Deploy and verify the application
+    # ==========================================================================
+    #
+    # Use the OpenShift-provided client ClusterTask to execute deployment
+    # commands against the target Kubernetes cluster.
+    #
+    # The deployment reuses the declarative Kubernetes manifests created
+    # during the preceding lab instead of generating infrastructure resources
+    # entirely through imperative CLI commands.
+    #
+    # This keeps application infrastructure under version control and ensures
+    # that manual and automated deployments share the same configuration.
+    #
+    # Deployment is followed by rollout verification so that submitting the
+    # Kubernetes manifests alone is not treated as sufficient evidence of
+    # a successful deployment.
+
+    - name: deploy
+      workspaces:
+        # The openshift-client Task exposes its manifest workspace using
+        # the name "manifest-dir".
+        #
+        # Bind it to the shared repository workspace so that the existing
+        # deploy/ directory is accessible without another repository clone.
+        - name: manifest-dir
+          workspace: pipeline-workspace
+
+      taskRef:
+        name: openshift-client
+
+        # Use the cluster-provided OpenShift client implementation rather
+        # than maintaining a dedicated client image and authentication script.
+        kind: ClusterTask
+
+      params:
+        - name: SCRIPT
+          value: |
+            # Stop execution when an unhandled command fails or when the
+            # script attempts to access an unset shell variable.
+            #
+            # This prevents the deployment from continuing after a failed
+            # manifest update or Kubernetes operation.
+            set -eu
+
+            echo "Updating manifest..."
+
+            # Verify that the deployment manifest contains the expected
+            # placeholder before attempting image substitution.
+            #
+            # A missing placeholder would otherwise allow sed to succeed
+            # without modifying the intended image reference.
+            grep -q "IMAGE_NAME_HERE" deploy/deployment.yaml
+
+            # Replace the environment-independent placeholder with the
+            # exact image reference supplied to the Buildah Task.
+            #
+            # Use "|" as the sed delimiter because container registry
+            # references contain forward slashes.
+            #
+            # The modification affects the temporary repository checkout,
+            # preserving the reusable placeholder in the Git repository.
+            sed -i "s|IMAGE_NAME_HERE|$(params.build-image)|g" deploy/deployment.yaml
+
+            # Print the resulting deployment manifest for traceability
+            # and troubleshooting. Database credentials remain referenced
+            # through Kubernetes Secrets rather than embedded as plaintext.
+            cat deploy/deployment.yaml
+
+            echo "Deploying to OpenShift..."
+
+            # Apply the version-controlled Kubernetes manifests using
+            # declarative resource management.
+            #
+            # Unlike oc create, oc apply can create missing resources
+            # and reconcile existing resources with the desired configuration,
+            # making it appropriate for repeated CD executions.
+            oc apply -f deploy/
+
+            # Force a new rollout even when the image tag remains unchanged.
+            #
+            # The course uses a reusable image tag, so publishing new image
+            # content may not change the Deployment's image reference.
+            #
+            # Restarting the Deployment ensures that replacement Pods are
+            # requested. With imagePullPolicy: Always, newly started
+            # containers resolve the configured image reference again.
+            #
+            # Production pipelines should generally prefer immutable image
+            # references, such as commit-specific tags or image digests,
+            # rather than relying on mutable tags and forced restarts.
+            oc rollout restart deployment/accounts
+
+            # Wait for Kubernetes to report successful completion of the
+            # Deployment rollout instead of immediately declaring success
+            # after submitting the manifests.
+            #
+            # The bounded timeout prevents the pipeline from waiting
+            # indefinitely when image retrieval, scheduling, or application
+            # initialization problems occur.
+            oc rollout status deployment/accounts --timeout=180s
+
+            # Display the application Pods to provide operational evidence
+            # of the resulting deployment in the pipeline execution logs.
+            oc get pods -l app=accounts
+
+      # Deployment must occur only after the container image has been
+      # successfully built and published.
+      #
+      # This preserves the complete dependency chain and prevents deployment
+      # of an image from a failed or incomplete build.
+      runAfter:
+        - build
