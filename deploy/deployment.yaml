@@ -1,27 +1,226 @@
+# ==============================================================================
+# Accounts Microservice — Kubernetes Deployment
+# ==============================================================================
+#
+# Purpose:
+#   Define the desired runtime configuration of the Accounts microservice
+#   within a Kubernetes/OpenShift cluster.
+#
+# Architecture:
+#   - Three application replicas managed by a Kubernetes Deployment.
+#   - Container images built and published through the Tekton CD pipeline.
+#   - HTTP application traffic served by Gunicorn on port 8080.
+#   - External PostgreSQL database accessed through a Kubernetes Service.
+#   - Database configuration supplied through Kubernetes Secret references.
+#
+# Design principles:
+#   - Declarative infrastructure management.
+#   - Separation of application code and environment-specific configuration.
+#   - Reusable, environment-independent deployment manifests.
+#   - Externalized database credentials.
+#   - Horizontal scalability and automated workload reconciliation.
+#
+# Infrastructure dependencies:
+#   - Container image published to an accessible image registry.
+#   - PostgreSQL Service named "postgresql".
+#   - Kubernetes Secret named "postgresql".
+#   - Application Service defined in deploy/service.yaml.
+#
+# Continuous deployment integration:
+#   The Tekton pipeline substitutes the container image placeholder with
+#   the image reference produced by the Buildah stage before applying
+#   this manifest to the target cluster.
+#
+#   Do not apply this manifest directly before resolving the image
+#   placeholder through the intended deployment workflow.
+#
+# ==============================================================================
+
+# Use the stable Kubernetes apps/v1 API for managing Deployments.
+# A Deployment is appropriate for this stateless application workload
+# because Kubernetes manages replica reconciliation and rolling updates.
 apiVersion: apps/v1
 kind: Deployment
+
 metadata:
+  # Resource-level labels support identification, filtering, and operational
+  # inspection of the Deployment independently of its managed Pods.
   labels:
     app: accounts
+
+  # Maintain a stable resource name referenced by the deployment pipeline,
+  # rollout commands, and Kubernetes operational tooling.
   name: accounts
+
+  # The namespace is intentionally not hardcoded. The manifest can therefore
+  # be applied within the namespace selected by the OpenShift environment.
+
 spec:
+  # ============================================================================
+  # Replica strategy
+  # ============================================================================
+  #
+  # Maintain three application replicas to distribute incoming requests
+  # across multiple application instances and reduce dependence on a
+  # single running Pod.
+  #
+  # A Deployment controller continuously reconciles the actual replica
+  # count with this desired state and replaces failed or deleted Pods.
+  #
+  # Three replicas are retained from the preceding Kubernetes lab.
+  # A fixed replica count is sufficient for the course MVP; production
+  # workloads may additionally require metrics-based autoscaling and
+  # topology-aware Pod placement.
+  #
+  # Multiple replicas alone do not guarantee high availability across
+  # separate worker nodes or failure domains.
+
   replicas: 3
+
+  # ============================================================================
+  # Workload selection
+  # ============================================================================
+  #
+  # The selector identifies the Pods managed by this Deployment.
+  # Its labels must match the labels defined in the Pod template.
+  #
+  # A stable application label avoids coupling workload management to
+  # dynamically generated Pod names, container image tags, or releases.
+
   selector:
     matchLabels:
       app: accounts
+
+  # ============================================================================
+  # Pod template
+  # ============================================================================
+  #
+  # The Pod template defines the desired configuration of every application
+  # replica created and managed by the Deployment.
+
   template:
     metadata:
       labels:
+        # Maintain consistency with the Deployment selector and the
+        # selector configured in deploy/service.yaml.
+        #
+        # The Service can consequently discover the application Pods
+        # through labels rather than relying on changing Pod IP addresses.
         app: accounts
+
     spec:
       containers:
+        # ======================================================================
+        # Application container
+        # ======================================================================
+        #
+        # Each Pod runs one Accounts application container.
+        #
+        # PostgreSQL is intentionally deployed as a separate workload
+        # rather than as a sidecar inside each application Pod.
+        # This allows the application and database to be managed and
+        # scaled independently.
+
         - name: accounts
-          image: us.icr.io/sn-labs-beba4267/accounts:1
+
+          # ====================================================================
+          # Container image configuration
+          # ====================================================================
+          #
+          # The image reference is intentionally parameterized through a
+          # placeholder instead of hardcoding a registry address, namespace,
+          # repository, or image tag.
+          #
+          # During deployment, the Tekton pipeline replaces this placeholder
+          # with the same image reference supplied to the Buildah Task.
+          #
+          # This separates infrastructure configuration from environment-
+          # specific build outputs and allows the same manifest to be reused
+          # across compatible OpenShift environments.
+
+          image: IMAGE_NAME_HERE
+
+          # Require Kubernetes to resolve the configured image reference
+          # whenever the container starts.
+          #
+          # The course pipeline repeatedly publishes to a reusable image tag.
+          # Using IfNotPresent could allow a node to reuse an older locally
+          # cached image associated with that tag.
+          #
+          # Always complements the explicit rollout restart performed by the
+          # Tekton deployment Task, ensuring that replacement containers
+          # resolve the image reference again.
+          #
+          # This policy does not itself restart existing containers and does
+          # not necessarily download layers already present locally.
+          #
+          # Production deployments should generally prefer immutable image
+          # references, such as commit-specific tags or image digests, for
+          # stronger release traceability and reproducibility.
+          imagePullPolicy: Always
+
+          # ====================================================================
+          # Container network configuration
+          # ====================================================================
+          #
+          # Match the HTTP port configured in the application's Dockerfile
+          # and Gunicorn startup command.
+          #
+          # Keeping the container and Service ports consistent simplifies
+          # connectivity and avoids unnecessary application-specific port
+          # translation.
+          #
+          # Declaring containerPort documents the intended application port.
+          # It does not independently expose the application outside the Pod.
+          # Network access is provided through the corresponding Kubernetes
+          # Service and, where required, an OpenShift Route.
+
           ports:
             - containerPort: 8080
+
+          # ====================================================================
+          # Runtime environment configuration
+          # ====================================================================
+          #
+          # Inject database connection settings through environment variables
+          # rather than embedding environment-specific configuration and
+          # credentials in the application source code or container image.
+          #
+          # This enables the same application image to operate across
+          # different environments without being rebuilt solely to change
+          # database connection settings.
+          #
+          # Database-related values are obtained from the existing Secret
+          # created by the PostgreSQL deployment template.
+
           env:
+            # ------------------------------------------------------------------
+            # PostgreSQL service discovery
+            # ------------------------------------------------------------------
+            #
+            # Use the Kubernetes Service name instead of a static database
+            # Pod IP address.
+            #
+            # Kubernetes DNS resolves this name to the corresponding
+            # PostgreSQL Service within the application's namespace.
+            # This avoids coupling the application to an individual
+            # database Pod whose IP address may change after recreation.
+            #
+            # The hostname is not a credential and can be declared directly.
+
             - name: DATABASE_HOST
               value: postgresql
+
+            # ------------------------------------------------------------------
+            # Database name
+            # ------------------------------------------------------------------
+            #
+            # Obtain the database name from the PostgreSQL Secret rather
+            # than duplicating the value in this manifest.
+            #
+            # Referencing the existing Secret keeps the application
+            # configuration aligned with the database instance provisioned
+            # by OpenShift.
 
             - name: DATABASE_NAME
               valueFrom:
@@ -29,14 +228,81 @@ spec:
                   name: postgresql
                   key: database-name
 
+            # ------------------------------------------------------------------
+            # Database authentication password
+            # ------------------------------------------------------------------
+            #
+            # Retrieve the password through a Kubernetes Secret reference.
+            # Never embed database passwords directly in version-controlled
+            # manifests, Dockerfiles, application code, or image layers.
+            #
+            # Kubernetes supplies the referenced value to the container at
+            # startup without requiring the plaintext password to appear
+            # in this Deployment definition.
+            #
+            # Secret references reduce accidental credential disclosure in
+            # source control but do not replace appropriate namespace
+            # isolation, RBAC, encryption at rest, and access controls.
+
             - name: DATABASE_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: postgresql
                   key: database-password
 
+            # ------------------------------------------------------------------
+            # Database authentication username
+            # ------------------------------------------------------------------
+            #
+            # Retrieve the username from the same PostgreSQL Secret to
+            # keep the connection configuration consistent with the
+            # credentials provisioned for the database instance.
+            #
+            # Explicit secretKeyRef mappings are used instead of importing
+            # the entire Secret through envFrom. This limits the container
+            # environment to the specific values required by the application.
+
             - name: DATABASE_USER
               valueFrom:
                 secretKeyRef:
                   name: postgresql
                   key: database-user
+
+# ==============================================================================
+# Operational considerations
+# ==============================================================================
+#
+# Secret lifecycle:
+#   The referenced Secret and its required keys must exist before the
+#   application containers can start successfully.
+#
+#   Secret values injected through environment variables are resolved at
+#   container startup. Updating a Secret does not automatically refresh
+#   those values inside already-running application containers.
+#
+# Database lifecycle:
+#   The PostgreSQL instance provisioned during the course uses ephemeral
+#   storage for laboratory purposes. Production database deployments require
+#   appropriate persistent storage, backup, recovery, and availability
+#   strategies.
+#
+# Deployment strategy:
+#   The default Kubernetes Deployment rolling-update strategy is retained.
+#   The Tekton pipeline explicitly waits for rollout completion before
+#   reporting its deployment Task as successful.
+#
+# Future production hardening:
+#   - Application-specific startup, readiness, and liveness probes.
+#   - CPU and memory resource requests and limits.
+#   - Explicit security context and least-privilege runtime policies.
+#   - Horizontal Pod Autoscaler and Pod Disruption Budget.
+#   - Topology spread constraints or appropriate Pod anti-affinity.
+#   - Immutable container image references and release traceability.
+#   - Persistent database storage and tested recovery procedures.
+#   - Application-level monitoring, alerting, and HTTP smoke tests.
+#
+# These enhancements are deliberately documented rather than introduced
+# without validation, preserving the functional scope and compatibility
+# of the current course implementation.
+#
+# ==============================================================================
